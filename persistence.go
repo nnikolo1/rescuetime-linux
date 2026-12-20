@@ -6,11 +6,28 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 // PersistenceStore handles saving and loading unsubmitted sessions to disk
 type PersistenceStore struct {
 	filePath string
+	lockFile *os.File
+}
+
+// Lock takes an exclusive lock so two instances can't share (and
+// double-submit) the same queue file. The lock is released at exit.
+func (ps *PersistenceStore) Lock() error {
+	f, err := os.OpenFile(ps.filePath+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return fmt.Errorf("cannot open lock file: %v", err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return fmt.Errorf("another instance is already using %s (is the systemd service running?)", ps.filePath)
+	}
+	ps.lockFile = f
+	return nil
 }
 
 // dataDir returns the data directory path, respecting XDG_DATA_HOME
@@ -59,7 +76,7 @@ func (ps *PersistenceStore) SaveSessions(sessions []ActivitySession) error {
 	}
 
 	tmpPath := ps.filePath + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
+	if err := os.WriteFile(tmpPath, data, 0600); err != nil {
 		return fmt.Errorf("failed to write temp file: %v", err)
 	}
 

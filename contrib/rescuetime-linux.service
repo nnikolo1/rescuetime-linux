@@ -1,0 +1,29 @@
+# systemd user unit for rescuetime-linux.
+# Install:
+#   go build -o ~/.local/bin/rescuetime-linux .
+#   install -Dm644 contrib/rescuetime-linux.service ~/.config/systemd/user/rescuetime-linux.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now rescuetime-linux.service
+# Credentials and RESCUE_TIME_* settings: ~/.config/rescuetime-linux/.env
+# Logs: journalctl --user -u rescuetime-linux -f
+
+[Unit]
+Description=RescueTime activity tracker (rescuetime-linux)
+Documentation=https://github.com/robwilde/rescuetime-linux
+PartOf=graphical-session.target
+After=graphical-session.target
+# Don't crash-loop forever if something is badly wrong (e.g. no credentials)
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/rescuetime-linux -track -submit -quiet
+Restart=on-failure
+RestartSec=30
+# Time for the final submission on logout
+TimeoutStopSec=75
+Nice=10
+
+[Install]
+WantedBy=graphical-session.target

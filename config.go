@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -43,6 +45,15 @@ type Config struct {
 	PersistencePath    string   `json:"persistence_path"`
 	LegacyAPIEndpoint  string   `json:"legacy_api_endpoint"`
 	NativeAPIEndpoint  string   `json:"native_api_endpoint"`
+
+	// Backend selects window detection: auto, gnome, hyprland, xdotool
+	Backend string `json:"backend"`
+	// IdleThreshold: no input for this long (or screen locked) = away; 0 disables
+	IdleThreshold Duration `json:"idle_threshold"`
+	// ExcludeTitles sends no window titles, only app names
+	ExcludeTitles bool `json:"exclude_titles"`
+	// IgnoreApps lists app names (after normalisation) or window classes not to track
+	IgnoreApps []string `json:"ignore_apps"`
 }
 
 // DefaultConfig returns the default configuration
@@ -58,6 +69,8 @@ func DefaultConfig() Config {
 		PersistencePath:    "",
 		LegacyAPIEndpoint:  "https://www.rescuetime.com/anapi/offline_time_post",
 		NativeAPIEndpoint:  "https://api.rescuetime.com/api/resource/user_client_events",
+		Backend:            "auto",
+		IdleThreshold:      Duration{180 * time.Second},
 	}
 }
 
@@ -130,4 +143,73 @@ func (c *Config) ApplyCLIFlags(flags map[string]string) {
 	if v, ok := flags["log-file"]; ok {
 		c.LogFile = v
 	}
+}
+
+// ApplyEnv overrides settings from environment variables (which may come
+// from the .env file):
+//
+//	RESCUE_TIME_BACKEND          auto | gnome | hyprland | xdotool
+//	RESCUE_TIME_IDLE_THRESHOLD   duration ("3m") or seconds ("180"); 0 disables
+//	RESCUE_TIME_EXCLUDE_TITLES   true/1/yes to send no window titles
+//	RESCUE_TIME_IGNORE_APPS      comma-separated app names not to track
+func (c *Config) ApplyEnv(getenv func(string) string) error {
+	if v := strings.TrimSpace(getenv("RESCUE_TIME_BACKEND")); v != "" {
+		c.Backend = v
+	}
+	if v := strings.TrimSpace(getenv("RESCUE_TIME_IDLE_THRESHOLD")); v != "" {
+		d, err := parseSecondsOrDuration(v)
+		if err != nil {
+			return fmt.Errorf("RESCUE_TIME_IDLE_THRESHOLD: %v", err)
+		}
+		c.IdleThreshold = Duration{d}
+	}
+	if v := strings.TrimSpace(getenv("RESCUE_TIME_EXCLUDE_TITLES")); v != "" {
+		switch strings.ToLower(v) {
+		case "1", "true", "yes", "on":
+			c.ExcludeTitles = true
+		case "0", "false", "no", "off":
+			c.ExcludeTitles = false
+		default:
+			return fmt.Errorf("RESCUE_TIME_EXCLUDE_TITLES: want true or false, got %q", v)
+		}
+	}
+	if v, ok := lookupNonEmpty(getenv, "RESCUE_TIME_IGNORE_APPS"); ok {
+		c.IgnoreApps = nil
+		for _, app := range strings.Split(v, ",") {
+			if app = strings.TrimSpace(app); app != "" {
+				c.IgnoreApps = append(c.IgnoreApps, app)
+			}
+		}
+	}
+	return nil
+}
+
+func lookupNonEmpty(getenv func(string) string, key string) (string, bool) {
+	v := strings.TrimSpace(getenv(key))
+	return v, v != ""
+}
+
+func parseSecondsOrDuration(v string) (time.Duration, error) {
+	if n, err := strconv.Atoi(v); err == nil {
+		return time.Duration(n) * time.Second, nil
+	}
+	return time.ParseDuration(v)
+}
+
+// ResolveEnvFile returns the .env path to load: the configured path if it
+// exists, else .env in the config directory. "" if neither exists.
+func (c *Config) ResolveEnvFile() string {
+	candidates := []string{c.EnvFilePath}
+	if dir := configDir(); dir != "" {
+		candidates = append(candidates, filepath.Join(dir, ".env"))
+	}
+	for _, p := range candidates {
+		if p == "" {
+			continue
+		}
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return ""
 }

@@ -1,18 +1,21 @@
 # RescueTime Linux Activity Tracker
 
-A native Linux activity tracker for [RescueTime](https://www.rescuetime.com) that monitors active window usage and submits time tracking data via the RescueTime API. Supports Hyprland and GNOME/X11 with auto-detection.
+A native Linux activity tracker for [RescueTime](https://www.rescuetime.com) that monitors active window usage and submits time tracking data via the RescueTime API. Supports GNOME on Wayland (via a small GNOME Shell extension), Hyprland, and X11 with auto-detection.
 
 > **Status:** Phases 1-6 complete. Dual-mode API active. Tests and packaging pending (Phases 7-8).
 
 ## Features
 
-- **Multi-Compositor Support** — Hyprland (`hyprctl`) and GNOME/X11 (`xdotool`) with auto-detection
+- **Multi-Desktop Support** — GNOME Wayland (Focused Window D-Bus extension), Hyprland (`hyprctl`) and X11 (`xdotool`) with auto-detection
+- **Idle & Lock Detection (GNOME)** — Pauses tracking when the screen is locked or there's no input for 3 minutes, and doesn't count the idle time
+- **Privacy Options** — Send app names only (no window titles) and/or ignore listed apps
+- **Dry Run** — Print exactly what would be submitted without sending anything
 - **Smart Session Tracking** — Automatically tracks time spent in each application
 - **Intelligent Merging** — Merges brief window switches to the same app (< 30 seconds)
 - **Session Filtering** — Ignores very short sessions (< 10 seconds) to reduce noise
 - **Dual-Mode API Submission** — Native client API first, automatic legacy fallback
 - **Parallel Bounded Concurrency** — Submits activities via 3 concurrent goroutines
-- **Session Persistence** — Saves unsubmitted sessions to disk for crash recovery
+- **Durable Queue** — Unsent sessions are saved to disk every minute and retried until sent, so restarts, crashes and network outages don't lose data
 - **JSON Configuration** — XDG-compliant config file with CLI flag overrides
 - **Structured Logging** — `log/slog`-based logging with configurable levels and file output
 - **Window Title Cleaning** — Regex pipeline strips notification counts and browser suffixes
@@ -25,8 +28,8 @@ A native Linux activity tracker for [RescueTime](https://www.rescuetime.com) tha
 ## Requirements
 
 - **OS:** Linux with Wayland or X11
-- **Compositor:** Hyprland (`hyprctl`) or X11/XWayland (`xdotool`) — auto-detected
-- **Runtime:** Go 1.22+ (uses `log/slog`, integer range)
+- **Desktop:** GNOME 45+ with the [Focused Window D-Bus](https://extensions.gnome.org/extension/5592/) extension, Hyprland (`hyprctl`), or X11/XWayland (`xdotool`) — auto-detected
+- **Build:** Go 1.25+
 - **RescueTime Account:** Free or paid account with API access
 
 ## Installation
@@ -159,34 +162,93 @@ The application loads configuration from a JSON file at `~/.config/rescuetime-li
 | `-stats-interval` | `60s` | Interval for live stats display (e.g., `10s`, `60s`) |
 | `-log-level` | `""` | Log level override: `debug`, `info`, `warn`, `error` |
 | `-log-file` | `""` | Log file path override |
+| `-dry-run` | `false` | Track and print the sessions that would be submitted (at each submission interval and on exit); sends and saves nothing |
+| `-quiet` | `false` | Don't print each window change (for services; changes are logged at debug level) |
+| `-backend` | `auto` | Window backend: `auto`, `gnome`, `hyprland`, `xdotool` |
 
 ### Running as a Service
 
-**Systemd service (recommended for autostart):**
+A systemd user unit is provided in [`contrib/rescuetime-linux.service`](contrib/rescuetime-linux.service):
 
-```ini
-# ~/.config/systemd/user/rescuetime.service
-[Unit]
-Description=RescueTime Activity Tracker
-After=graphical-session.target
-
-[Service]
-Type=simple
-ExecStart=/path/to/active-window -track -submit -log-file /tmp/rescuetime.log
-Restart=on-failure
-RestartSec=10
-EnvironmentFile=%h/.config/rescuetime-linux/.env
-Environment="WAYLAND_DISPLAY=wayland-1"
-
-[Install]
-WantedBy=default.target
-```
-
-Enable and start:
 ```bash
-systemctl --user enable rescuetime.service
-systemctl --user start rescuetime.service
+go build -o ~/.local/bin/rescuetime-linux .
+mkdir -p ~/.config/rescuetime-linux
+cp .env ~/.config/rescuetime-linux/.env    # credentials + optional RESCUE_TIME_* settings
+chmod 600 ~/.config/rescuetime-linux/.env
+install -Dm644 contrib/rescuetime-linux.service ~/.config/systemd/user/rescuetime-linux.service
+systemctl --user daemon-reload
+systemctl --user enable --now rescuetime-linux.service
+journalctl --user -u rescuetime-linux -f   # logs
 ```
+
+The unit runs `-track -submit -quiet`, starts with the graphical session (`PartOf`/`After=graphical-session.target`), restarts on failure, and has 75 s on logout to make a final submission. Only one instance can use the queue at a time, so stop the service (`systemctl --user stop rescuetime-linux`) before running `-track` by hand; `-dry-run` can run alongside it.
+
+## GNOME (Wayland)
+
+GNOME on Wayland doesn't let ordinary programs see which window has focus, so the GNOME backend asks GNOME Shell through the **Focused Window D-Bus** extension ([extensions.gnome.org/extension/5592](https://extensions.gnome.org/extension/5592/), uuid `focused-window-dbus@flexagoon.com`). Tested on Ubuntu 26.04 with GNOME Shell 50.1 and extension version 12.
+
+### Setup
+
+1. Install the extension, from the website or with the zip:
+   ```bash
+   gnome-extensions install --force focused-window-dbus@flexagoon.com.shell-extension.zip
+   ```
+   then **log out and back in** (Wayland only loads new extensions at login) and enable it:
+   ```bash
+   gnome-extensions enable focused-window-dbus@flexagoon.com
+   gnome-extensions list --enabled | grep focused-window
+   ```
+2. Check it answers:
+   ```bash
+   gdbus call --session --dest org.gnome.Shell \
+     --object-path /org/gnome/shell/extensions/FocusedWindow \
+     --method org.gnome.shell.extensions.FocusedWindow.Get
+   ```
+3. Build, then try it: `./active-window` prints the focused window; `./active-window -dry-run -submission-interval 1m` shows what would be sent.
+4. Install the systemd unit (see [Running as a Service](#running-as-a-service)).
+
+The backend is chosen automatically when `XDG_CURRENT_DESKTOP` contains `GNOME`; force it with `-backend gnome` or `RESCUE_TIME_BACKEND=gnome`.
+
+### How it works
+
+- **Focused window:** `org.gnome.shell.extensions.FocusedWindow.Get` on `org.gnome.Shell` returns JSON (`title`, `wm_class`, `wm_class_instance`, `pid`, …), or `{}` when nothing has focus. The extension's `FocusChanged` signal wakes the tracker immediately on app switches; it also polls every **5 s** (instead of 200 ms) to catch title changes and idle. CPU use is negligible.
+- **App names:** the window class is mapped to a stable, executable-style name: `Google-chrome` → `google-chrome`, `Code` → `code`, `org.gnome.Nautilus` → `nautilus`, `org.gnome.Ptyxis` → `ptyxis`, snap `firefox_firefox` → `firefox`, Chrome apps/PWAs → `google-chrome` (see `appname.go`).
+- **No focus:** desktop, empty overview and the desktop-icons window count as no activity.
+- **Away:** `org.gnome.Mutter.IdleMonitor.GetIdletime` (no keyboard/mouse input for the idle threshold, default 180 s) or `org.gnome.ScreenSaver.GetActive` (screen locked) ends the current session **at the time of the last input**, so the idle minutes aren't counted. Tracking resumes on the next input.
+- **Resilience:** if the extension isn't loaded yet, is disabled, or breaks after a GNOME update, one clear error is logged, nothing is counted while the window is unknown, polling backs off up to 1 minute, and tracking resumes by itself when it works again (a recovery line is logged). The process doesn't exit, so systemd doesn't crash-loop.
+
+### Settings
+
+Set in the environment or in `.env` (`./.env`, else `~/.config/rescuetime-linux/.env`). Real environment variables win over `.env`.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `RESCUE_TIME_API_KEY` | | Legacy Offline Time API key |
+| `RESCUE_TIME_ACCOUNT_KEY`, `RESCUE_TIME_DATA_KEY` | | Native client API keys (optional) |
+| `RESCUE_TIME_IDLE_THRESHOLD` | `180` | Seconds (or a duration like `5m`) without input before you're counted as away; `0` disables idle and lock detection |
+| `RESCUE_TIME_EXCLUDE_TITLES` | `false` | `true` sends app names only, no window titles |
+| `RESCUE_TIME_IGNORE_APPS` | | Comma-separated app names (as shown in the output, e.g. `slack,signal`) or window classes not to track at all |
+| `RESCUE_TIME_BACKEND` | `auto` | `auto`, `gnome`, `hyprland`, `xdotool` |
+
+The same settings can go in `config.json` as `idle_threshold`, `exclude_titles`, `ignore_apps` and `backend`.
+
+### How it shows up in RescueTime
+
+Verified on a Premium account in December 2026:
+
+- **The native client API does not work** with keys from `-activate`. It returns 401 with the account key alone, and 422 `Invalid ClientEvent` with Bearer auth. The tracker tries it once per run, logs one warning, then uses the Offline Time API until restart. To skip it entirely, leave `RESCUE_TIME_ACCOUNT_KEY`/`RESCUE_TIME_DATA_KEY` out of `.env`.
+- **Offline Time works.** Each entry appears in reports as **`<App> (offline)`** (e.g. `Ptyxis (offline)`), category *Uncategorized* until you categorise it in RescueTime. It shows as offline time, not as normal app activity from a device.
+- **Offline time only fills gaps.** RescueTime counts in 5-minute blocks. Where another device (e.g. a laptop with the RescueTime app) already logged time in a block, only the remaining seconds of the block are credited to this PC, and anything beyond that is dropped silently. You're never double-counted, but while you use two computers at once the other one wins.
+- Because of that, entries are sent at their **real start and end times** (`start_time`/`end_time`, to the second). Back-to-back sessions of one app become one entry, and entries are capped at RescueTime's 4-hour limit. A short (under a minute) trailing session is held until the next batch so it can be joined with its continuation.
+- The Offline Time API answers `201` with `"Offline Time posted for …"`. With `-log-level info` each entry is logged with RescueTime's reply.
+
+### Known limitations
+
+- **Depends on a third-party extension.** If GNOME updates past the extension's supported versions, the tracker logs `Focused Window D-Bus GNOME extension is not available` and records nothing until the extension is updated. Check with `journalctl --user -u rescuetime-linux`.
+- **Idle = no keyboard/mouse input.** Watching a video or reading without touching anything for 3+ minutes counts as away; raise `RESCUE_TIME_IDLE_THRESHOLD` if that matters.
+- **Input sharing (Deskflow, Synergy, Barrier).** When this PC is the server and the cursor is on another computer, GNOME still sees keyboard/mouse input here, so time keeps being credited to the last focused window on this PC.
+- **Window titles** are what apps report. For browsers that's the page title; website time is better left to the RescueTime browser extension. Use `RESCUE_TIME_IGNORE_APPS=google-chrome` if the browser shouldn't be counted twice.
+- **Titles of sandboxed or XWayland apps** may be generic, and some apps (Electron) report a lowercase class; the name mapping covers the common cases only.
 
 ## Architecture
 
@@ -194,10 +256,13 @@ systemctl --user start rescuetime.service
 
 | File | Purpose |
 |------|---------|
-| `active-window.go` | Window helpers, `monitorWindowChanges`, `main` |
-| `window.go` | `WindowBackend` interface, `ActiveWindow` struct, compositor backends (Hyprland, Xdotool), auto-detection |
+| `active-window.go` | Window helpers, summary output, `main` |
+| `monitor.go` | `Monitor`: poll loop, idle/lock handling, privacy filter, on-disk queue, background submission |
+| `window.go` | `WindowBackend`/`IdleDetector` interfaces, Hyprland and xdotool backends, backend selection |
+| `gnome.go` | GNOME backend (Focused Window D-Bus extension) and idle/lock detector (Mutter, ScreenSaver) |
+| `appname.go` | Window class → app name mapping |
 | `tracker.go` | `ActivitySession`, `ActivitySummary`, `ActivityTracker` and all tracking methods |
-| `api.go` | API types, activation, submission (parallel with bounded concurrency) |
+| `api.go` | API types, activation, `Submitter` (native with legacy fallback, bounded concurrency) and dry-run submitter |
 | `config.go` | `Config` struct, `Duration` JSON wrapper, XDG-aware config loading |
 | `logging.go` | Structured logging setup with `log/slog` |
 | `persistence.go` | `PersistenceStore` for saving/loading unsubmitted sessions |
@@ -309,15 +374,15 @@ The application uses a **native-first with legacy-fallback** strategy:
 3. **Fallback** — If native API fails, automatically retry with the legacy API
 4. **Legacy-only** — If no native credentials, use the legacy API directly
 
-Activities under 1 minute are filtered out before submission. All submissions use bounded concurrency (3 goroutines) and exponential backoff retry (3 attempts).
+Sessions under the minimum duration (10 s) are never recorded. Native submissions use bounded concurrency (3 goroutines); every request retries with exponential backoff (3 attempts), and failed sessions stay queued on disk for the next run.
 
 ### Legacy API
 
 - **Endpoint:** `https://www.rescuetime.com/anapi/offline_time_post`
 - **Auth:** Query parameter `?key=API_KEY`
 - **Method:** POST JSON
-- **Timestamps:** `YYYY-MM-DD HH:MM:SS` format
-- **Duration:** In minutes (rounded up)
+- **Timestamps:** `start_time` and `end_time` as `YYYY-MM-DD HH:MM:SS`, local time (the account's time zone)
+- **Result:** `201` with `{"message":"Offline Time posted for …"}`; shown in reports as `<App> (offline)`, and only where no other device logged time (see "How it shows up in RescueTime")
 
 ### Native Client API
 
@@ -401,8 +466,8 @@ HTTP requests for testing authentication and endpoints are in `rescuetime-auth.h
 
 ## Platform Notes
 
-- **Auto-detection:** Checks for `hyprctl` (Hyprland) first, then `xdotool` (X11/XWayland)
-- **Display required:** Checks for `WAYLAND_DISPLAY` or `DISPLAY` environment variable
+- **Auto-detection:** GNOME (`XDG_CURRENT_DESKTOP` contains `GNOME`) first, then Hyprland, then `xdotool` (X11)
+- **Display required:** Hyprland/xdotool need `WAYLAND_DISPLAY` or `DISPLAY`; GNOME needs the D-Bus session bus
 - **Not portable:** Linux-only; macOS and Windows not supported
 
 ## Contributing

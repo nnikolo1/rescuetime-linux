@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"os/signal"
-	"syscall"
+	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -84,151 +84,10 @@ func getCurrentWindowInfo(backend WindowBackend) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if window == nil {
+		return "No focused window", nil
+	}
 	return formatWindowOutput(window.Title, window.Class), nil
-}
-
-func monitorWindowChanges(backend WindowBackend, cfg Config, submitToAPI bool, apiKey string, showStats bool, statsInterval time.Duration) {
-	var lastAppClass, lastWindowTitle string
-
-	// Create activity tracker and title cleaner
-	tracker := NewActivityTracker(cfg.MergeThreshold.Duration, cfg.MinDuration.Duration)
-	cleaner := NewTitleCleaner()
-
-	// Set up persistence
-	store, err := NewPersistenceStore(cfg.PersistencePath)
-	if err != nil {
-		slog.Warn("persistence disabled", "error", err)
-	} else {
-		// Load saved sessions from previous run
-		saved, err := store.LoadSessions()
-		if err != nil {
-			slog.Warn("failed to load saved sessions", "error", err)
-		} else if len(saved) > 0 {
-			tracker.LoadSessions(saved)
-		}
-	}
-
-	// Set up signal handling for graceful shutdown
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-
-	// Get initial window info and start the first session
-	window, err := backend.GetActiveWindow()
-	if err != nil {
-		slog.Error("failed to get initial window info", "error", err)
-		return
-	}
-
-	// Start the initial session with cleaned title
-	cleanedTitle := cleaner.Clean(window.Class, window.Title)
-	tracker.StartSession(window.Class, cleanedTitle)
-	lastAppClass = window.Class
-	lastWindowTitle = window.Title
-
-	// Print initial window (user-facing)
-	currentInfo := formatWindowOutput(window.Title, window.Class)
-	fmt.Printf("%s [%s]\n", currentInfo, time.Now().Format("15:04:05"))
-
-	pollTicker := time.NewTicker(cfg.PollingInterval.Duration)
-	defer pollTicker.Stop()
-
-	var submitTicker *time.Ticker
-	var submitChan <-chan time.Time
-
-	if submitToAPI {
-		submitTicker = time.NewTicker(cfg.SubmissionInterval.Duration)
-		defer submitTicker.Stop()
-		submitChan = submitTicker.C
-		slog.Info("API submission enabled", "interval", cfg.SubmissionInterval.Duration)
-	}
-
-	var statsTicker *time.Ticker
-	var statsChan <-chan time.Time
-	startTime := time.Now()
-
-	if showStats {
-		statsTicker = time.NewTicker(statsInterval)
-		defer statsTicker.Stop()
-		statsChan = statsTicker.C
-		slog.Info("live stats enabled", "interval", statsInterval)
-	}
-
-	for {
-		select {
-		case <-sigChan:
-			slog.Info("shutting down window monitor")
-
-			// End the current session
-			tracker.EndCurrentSession()
-
-			if submitToAPI {
-				// Submit final data then clear persistence
-				summaries := tracker.GetActivitySummaries()
-				submitActivitiesToRescueTime(apiKey, summaries)
-				if store != nil {
-					store.Clear()
-				}
-			} else if store != nil {
-				// Save sessions for next run
-				if err := store.SaveSessions(tracker.GetSessions()); err != nil {
-					slog.Error("failed to save sessions on shutdown", "error", err)
-				}
-			}
-
-			// Print summary before exit (user-facing)
-			printActivitySummary(tracker)
-			return
-
-		case <-submitChan:
-			slog.Debug("submission tick triggered")
-			summaries := tracker.GetActivitySummaries()
-			submitActivitiesToRescueTime(apiKey, summaries)
-
-			// Clear completed sessions after submission
-			tracker.ClearCompletedSessions()
-
-			// Save any remaining sessions to disk
-			if store != nil {
-				remaining := tracker.GetSessions()
-				if len(remaining) > 0 {
-					if err := store.SaveSessions(remaining); err != nil {
-						slog.Warn("failed to save remaining sessions", "error", err)
-					}
-				} else {
-					store.Clear()
-				}
-			}
-
-		case <-statsChan:
-			printLiveStats(tracker, startTime)
-
-		case <-pollTicker.C:
-			window, err := backend.GetActiveWindow()
-			if err != nil {
-				slog.Debug("failed to get active window", "error", err)
-				continue
-			}
-
-			// Check if the application or window title changed
-			if window.Class != lastAppClass || window.Title != lastWindowTitle {
-				slog.Debug("window changed",
-					"from_app", lastAppClass, "to_app", window.Class,
-					"title", window.Title)
-
-				// Start a new session with cleaned title
-				cleanedTitle := cleaner.Clean(window.Class, window.Title)
-				tracker.StartSession(window.Class, cleanedTitle)
-
-				// Print the change (user-facing)
-				currentInfo := formatWindowOutput(window.Title, window.Class)
-				fmt.Printf("%s [%s]\n", currentInfo, time.Now().Format("15:04:05"))
-
-				// Update tracking variables
-				lastAppClass = window.Class
-				lastWindowTitle = window.Title
-			}
-		}
-	}
 }
 
 func main() {
@@ -236,6 +95,10 @@ func main() {
 	monitor := flag.Bool("monitor", false, "Continuously monitor for window changes")
 	track := flag.Bool("track", false, "Monitor and track time spent in applications")
 	submit := flag.Bool("submit", false, "Submit activity data to RescueTime API")
+	dryRun := flag.Bool("dry-run", false, "Track and print the sessions that would be submitted, without sending or saving anything")
+	quiet := flag.Bool("quiet", false, "Don't print each window change (for running as a service)")
+	backendName := flag.String("backend", "", "Window backend: auto, gnome, hyprland, xdotool (default from config / RESCUE_TIME_BACKEND)")
+	activateFlag := flag.Bool("activate", false, "Register this computer with RescueTime (asks for email/password) and save the native API keys to ~/.config/rescuetime-linux/.env")
 	configPath := flag.String("config", "", "Config file path (default: ~/.config/rescuetime-linux/config.json)")
 
 	// Stats flags
@@ -249,7 +112,7 @@ func main() {
 	logFile := flag.String("log-file", "", "Log file path")
 	flag.Parse()
 
-	// Load configuration: defaults < config file < CLI flags
+	// Load configuration: defaults < config file < CLI flags < environment
 	cfg, err := LoadConfig(*configPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error loading config: %v\n", err)
@@ -258,10 +121,12 @@ func main() {
 
 	// Apply CLI flag overrides (only flags that were explicitly set)
 	cliFlags := make(map[string]string)
+	intervalSet := false
 	flag.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "interval":
 			cliFlags["interval"] = *interval
+			intervalSet = true
 		case "submission-interval":
 			cliFlags["submission-interval"] = *submissionInterval
 		case "log-level":
@@ -277,59 +142,58 @@ func main() {
 	cleanupLogger := setupLogger(level, cfg.LogFile)
 	defer cleanupLogger()
 
-	slog.Debug("configuration loaded",
-		"polling_interval", cfg.PollingInterval.Duration,
-		"submission_interval", cfg.SubmissionInterval.Duration,
-		"merge_threshold", cfg.MergeThreshold.Duration,
-		"min_duration", cfg.MinDuration.Duration,
-		"log_level", cfg.LogLevel)
-
-	// Check if we're running in a graphical environment (Wayland or X11)
-	if os.Getenv("WAYLAND_DISPLAY") == "" && os.Getenv("DISPLAY") == "" {
-		slog.Error("no graphical display found",
-			"hint", "Make sure you're running this in a Wayland or X11 environment")
-		os.Exit(1)
+	if *activateFlag {
+		envPath := filepath.Join(configDir(), ".env")
+		if err := runActivate(envPath); err != nil {
+			fmt.Fprintf(os.Stderr, "Activation failed: %v\n", err)
+			os.Exit(1)
+		}
+		return
 	}
 
-	// Auto-detect window backend (hyprctl or xdotool)
-	backend, err := DetectBackend()
+	// .env holds secrets and optional RESCUE_TIME_* settings
+	envFile := cfg.ResolveEnvFile()
+	if envFile != "" {
+		if err := loadEnvFile(envFile); err != nil {
+			slog.Error("failed to load .env file", "path", envFile, "error", err)
+			os.Exit(1)
+		}
+		slog.Debug("loaded env file", "path", envFile)
+	}
+	if err := cfg.ApplyEnv(os.Getenv); err != nil {
+		slog.Error("invalid setting", "error", err)
+		os.Exit(1)
+	}
+	if *backendName != "" {
+		cfg.Backend = *backendName
+	}
+
+	backend, idle, err := SelectBackend(cfg.Backend)
 	if err != nil {
 		slog.Error("no window backend available", "error", err)
 		os.Exit(1)
 	}
-	slog.Info("detected window backend", "backend", backend.Name())
 
-	if *monitor || *track {
-		if *track {
-			fmt.Printf("Tracking application usage (polling every %v). Press Ctrl+C to stop and see summary.\n",
-				cfg.PollingInterval.Duration)
-		} else {
-			fmt.Printf("Monitoring window changes (polling every %v). Press Ctrl+C to stop.\n",
-				cfg.PollingInterval.Duration)
-		}
+	// The GNOME backend gets pushed app switches, so it only needs to poll
+	// for title changes and idle: use a slower default to save CPU.
+	if backend.Name() == "gnome" && !intervalSet && cfg.PollingInterval == DefaultConfig().PollingInterval {
+		cfg.PollingInterval = Duration{5 * time.Second}
+	}
 
-		// Handle API submission setup
-		var apiKey string
-		if *submit {
-			// Load environment variables from .env file
-			err := loadEnvFile(cfg.EnvFilePath)
-			if err != nil {
-				slog.Error("failed to load .env file", "path", cfg.EnvFilePath, "error", err)
-				os.Exit(1)
-			}
+	slog.Info("starting",
+		"backend", backend.Name(),
+		"session", os.Getenv("XDG_SESSION_TYPE"),
+		"polling_interval", cfg.PollingInterval.Duration,
+		"idle_threshold", cfg.IdleThreshold.Duration,
+		"exclude_titles", cfg.ExcludeTitles,
+		"ignore_apps", strings.Join(cfg.IgnoreApps, ","))
+	if cfg.IdleThreshold.Duration <= 0 {
+		idle = nil
+	} else if idle == nil {
+		slog.Info("idle/lock detection not available for this backend")
+	}
 
-			// Get API key from environment
-			apiKey = os.Getenv("RESCUE_TIME_API_KEY")
-			if apiKey == "" {
-				slog.Error("RESCUE_TIME_API_KEY not found in environment")
-				os.Exit(1)
-			}
-
-			monitorWindowChanges(backend, cfg, true, apiKey, *stats, *statsInterval)
-		} else {
-			monitorWindowChanges(backend, cfg, false, "", *stats, *statsInterval)
-		}
-	} else {
+	if !*monitor && !*track && !*dryRun {
 		// Single execution mode
 		currentInfo, err := getCurrentWindowInfo(backend)
 		if err != nil {
@@ -337,5 +201,61 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println(currentInfo)
+		return
+	}
+
+	m := NewMonitor(backend, idle, cfg)
+	m.quiet = *quiet
+
+	switch {
+	case *dryRun:
+		if *submit {
+			slog.Warn("-dry-run given: nothing will be submitted")
+		}
+		m.submitter = &DryRunSubmitter{
+			Out:       os.Stdout,
+			UseNative: os.Getenv("RESCUE_TIME_DATA_KEY") != "" || os.Getenv("RESCUE_TIME_ACCOUNT_KEY") != "",
+		}
+	case *submit:
+		rs := NewRescueTimeSubmitter()
+		if rs.APIKey == "" && !rs.UseNative {
+			slog.Error("no RescueTime credentials: set RESCUE_TIME_API_KEY (or the native account/data keys) in the environment or .env",
+				"env_file", envFile)
+			os.Exit(1)
+		}
+		m.submitter = rs
+	}
+
+	// Dry runs neither read nor write the real queue, so they can't eat or
+	// duplicate data the service would send.
+	if !*dryRun {
+		store, err := NewPersistenceStore(cfg.PersistencePath)
+		if err != nil {
+			slog.Warn("persistence disabled", "error", err)
+		} else if err := store.Lock(); err != nil {
+			slog.Error("cannot start", "error", err)
+			os.Exit(1)
+		} else {
+			m.store = store
+			m.Load()
+		}
+	}
+
+	mode := "Tracking application usage"
+	switch {
+	case *dryRun:
+		mode = "Dry run: tracking and printing what would be submitted"
+	case *monitor && !*track:
+		mode = "Monitoring window changes"
+	}
+	fmt.Printf("%s (polling every %v). Press Ctrl+C to stop.\n", mode, cfg.PollingInterval.Duration)
+	if m.submitter != nil {
+		slog.Info("submission enabled", "interval", cfg.SubmissionInterval.Duration, "dry_run", *dryRun)
+	}
+
+	m.Run(cfg.PollingInterval.Duration, cfg.SubmissionInterval.Duration, *stats, *statsInterval)
+
+	if !*quiet {
+		printActivitySummary(m.tracker)
 	}
 }

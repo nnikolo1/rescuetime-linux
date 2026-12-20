@@ -4,3 +4,4 @@ active-window
 .env
 *.log
 sessions.json
+/rescuetime-linux

@@ -32,6 +32,15 @@ type ActivityTracker struct {
 	sessions       []ActivitySession
 	mergeThreshold time.Duration // merge sessions shorter than this threshold
 	minDuration    time.Duration // ignore sessions shorter than this
+
+	// continuation is true when the current session was started by Checkpoint,
+	// i.e. it continues a session that was already handed off. Such a session
+	// is stored however short it is, so splitting never loses time.
+	continuation bool
+
+	// archived holds per-app totals of sessions removed by Drain, so the
+	// exit summary and live stats still cover the whole run.
+	archived map[string]ActivitySummary
 }
 
 // NewActivityTracker creates a new activity tracker with the given configuration
@@ -40,15 +49,20 @@ func NewActivityTracker(mergeThreshold, minDuration time.Duration) *ActivityTrac
 		sessions:       make([]ActivitySession, 0),
 		mergeThreshold: mergeThreshold,
 		minDuration:    minDuration,
+		archived:       make(map[string]ActivitySummary),
 	}
 }
 
 // StartSession begins tracking a new activity session
 func (at *ActivityTracker) StartSession(appClass, windowTitle string) {
+	at.StartSessionAt(time.Now(), appClass, windowTitle)
+}
+
+// StartSessionAt begins a new activity session at the given time,
+// ending the current one (if any) at that time.
+func (at *ActivityTracker) StartSessionAt(now time.Time, appClass, windowTitle string) {
 	at.mu.Lock()
 	defer at.mu.Unlock()
-
-	now := time.Now()
 
 	// End the current session if one exists
 	if at.currentSession != nil && at.currentSession.Active {
@@ -62,12 +76,14 @@ func (at *ActivityTracker) StartSession(appClass, windowTitle string) {
 		WindowTitle: windowTitle,
 		Active:      true,
 	}
+	at.continuation = false
 }
 
-// endCurrentSessionUnsafe ends the current session (must be called with lock held)
-func (at *ActivityTracker) endCurrentSessionUnsafe(endTime time.Time) {
+// endCurrentSessionUnsafe ends the current session (must be called with lock
+// held). It reports whether the session was stored.
+func (at *ActivityTracker) endCurrentSessionUnsafe(endTime time.Time) bool {
 	if at.currentSession == nil || !at.currentSession.Active {
-		return
+		return false
 	}
 
 	at.currentSession.EndTime = endTime
@@ -75,7 +91,11 @@ func (at *ActivityTracker) endCurrentSessionUnsafe(endTime time.Time) {
 	at.currentSession.Active = false
 
 	// Only store sessions that meet minimum duration requirement
-	if at.currentSession.Duration >= at.minDuration {
+	// (continuations of an already-stored session are always kept)
+	keep := at.currentSession.Duration >= at.minDuration ||
+		(at.continuation && at.currentSession.Duration > 0)
+	at.continuation = false
+	if keep {
 		// Check if we should merge with the last session
 		if at.shouldMergeWithLastSession() {
 			at.mergeWithLastSession()
@@ -84,13 +104,106 @@ func (at *ActivityTracker) endCurrentSessionUnsafe(endTime time.Time) {
 			at.sessions = append(at.sessions, *at.currentSession)
 		}
 	}
+	return keep
 }
 
 // EndCurrentSession ends the currently active session
 func (at *ActivityTracker) EndCurrentSession() {
+	at.EndCurrentSessionAt(time.Now())
+}
+
+// EndCurrentSessionAt ends the currently active session at the given time.
+// Used to end a session at the moment the user went idle rather than when
+// idleness was detected. A time before the session start is clamped to it.
+func (at *ActivityTracker) EndCurrentSessionAt(t time.Time) {
 	at.mu.Lock()
 	defer at.mu.Unlock()
-	at.endCurrentSessionUnsafe(time.Now())
+	if at.currentSession != nil && t.Before(at.currentSession.StartTime) {
+		t = at.currentSession.StartTime
+	}
+	at.endCurrentSessionUnsafe(t)
+}
+
+// Checkpoint closes the current session at now and immediately continues it
+// as a new session with the same app and title, so the time so far can be
+// handed off (Drain) without waiting for the user to switch windows.
+func (at *ActivityTracker) Checkpoint(now time.Time) {
+	at.mu.Lock()
+	defer at.mu.Unlock()
+	if at.currentSession == nil || !at.currentSession.Active {
+		return
+	}
+	app, title, start := at.currentSession.AppClass, at.currentSession.WindowTitle, at.currentSession.StartTime
+	stored := at.endCurrentSessionUnsafe(now)
+	at.currentSession = &ActivitySession{
+		StartTime:   now,
+		AppClass:    app,
+		WindowTitle: title,
+		Active:      true,
+	}
+	// Only a continuation of a stored piece bypasses the minimum duration;
+	// otherwise the session is just restarted and judged as a whole later.
+	if !stored {
+		at.currentSession.StartTime = start
+	}
+	at.continuation = stored
+}
+
+// Drain removes and returns all completed sessions. Their totals are kept
+// for summaries.
+func (at *ActivityTracker) Drain() []ActivitySession {
+	at.mu.Lock()
+	defer at.mu.Unlock()
+	out := at.sessions
+	for _, s := range out {
+		addToSummary(at.archived, s, s.Duration)
+	}
+	at.sessions = make([]ActivitySession, 0)
+	return out
+}
+
+// SnapshotAt returns copies of the completed sessions plus the current
+// session as if it ended at now, without changing the tracker. Used to
+// persist in-progress data for crash recovery.
+func (at *ActivityTracker) SnapshotAt(now time.Time) []ActivitySession {
+	at.mu.RLock()
+	defer at.mu.RUnlock()
+	out := make([]ActivitySession, len(at.sessions), len(at.sessions)+1)
+	copy(out, at.sessions)
+	if c := at.currentSession; c != nil && c.Active && now.After(c.StartTime) {
+		d := now.Sub(c.StartTime)
+		if d >= at.minDuration || at.continuation {
+			snap := *c
+			snap.EndTime = now
+			snap.Duration = d
+			snap.Active = false
+			out = append(out, snap)
+		}
+	}
+	return out
+}
+
+// addToSummary adds a session's time to the per-app summary map.
+func addToSummary(m map[string]ActivitySummary, s ActivitySession, d time.Duration) {
+	summary, exists := m[s.AppClass]
+	if !exists {
+		summary = ActivitySummary{
+			AppClass:        s.AppClass,
+			ActivityDetails: s.WindowTitle,
+			FirstSeen:       s.StartTime,
+			LastSeen:        s.EndTime,
+		}
+	}
+	summary.TotalDuration += d
+	summary.SessionCount++
+	if s.StartTime.Before(summary.FirstSeen) {
+		summary.FirstSeen = s.StartTime
+	}
+	if !s.EndTime.Before(summary.LastSeen) {
+		summary.LastSeen = s.EndTime
+		summary.ActivityDetails = s.WindowTitle
+	}
+	m[s.AppClass] = summary
 }
 
 // shouldMergeWithLastSession checks if current session should be merged with the previous one
@@ -127,70 +240,25 @@ func (at *ActivityTracker) mergeWithLastSession() {
 	lastSession.WindowTitle = at.currentSession.WindowTitle
 }
 
-// GetActivitySummaries aggregates sessions by application class
+// GetActivitySummaries aggregates sessions by application class, including
+// drained sessions and the in-progress session.
 func (at *ActivityTracker) GetActivitySummaries() map[string]ActivitySummary {
 	at.mu.RLock()
 	defer at.mu.RUnlock()
 
-	summaries := make(map[string]ActivitySummary)
-
-	// Process all completed sessions
+	summaries := make(map[string]ActivitySummary, len(at.archived))
+	for k, v := range at.archived {
+		summaries[k] = v
+	}
 	for _, session := range at.sessions {
-		key := session.AppClass
-		summary, exists := summaries[key]
-
-		if !exists {
-			summary = ActivitySummary{
-				AppClass:        session.AppClass,
-				ActivityDetails: session.WindowTitle,
-				FirstSeen:       session.StartTime,
-				LastSeen:        session.EndTime,
-			}
-		}
-
-		// Update summary
-		summary.TotalDuration += session.Duration
-		summary.SessionCount++
-
-		// Update time boundaries
-		if session.StartTime.Before(summary.FirstSeen) {
-			summary.FirstSeen = session.StartTime
-		}
-		if session.EndTime.After(summary.LastSeen) {
-			summary.LastSeen = session.EndTime
-			// Use the most recent window title as activity details
-			summary.ActivityDetails = session.WindowTitle
-		}
-
-		summaries[key] = summary
+		addToSummary(summaries, session, session.Duration)
 	}
-
-	// Include current active session if exists
-	if at.currentSession != nil && at.currentSession.Active {
-		key := at.currentSession.AppClass
-		summary, exists := summaries[key]
-
-		currentDuration := time.Since(at.currentSession.StartTime)
-
-		if !exists {
-			summary = ActivitySummary{
-				AppClass:        at.currentSession.AppClass,
-				ActivityDetails: at.currentSession.WindowTitle,
-				FirstSeen:       at.currentSession.StartTime,
-				LastSeen:        time.Now(),
-			}
-		}
-
-		summary.TotalDuration += currentDuration
-		summary.SessionCount++
-
-		// Update activity details to current window title
-		summary.ActivityDetails = at.currentSession.WindowTitle
-		summary.LastSeen = time.Now()
-
-		summaries[key] = summary
+	if c := at.currentSession; c != nil && c.Active {
+		now := time.Now()
+		cur := *c
+		cur.EndTime = now
+		addToSummary(summaries, cur, now.Sub(c.StartTime))
 	}
-
 	return summaries
 }
 

@@ -20,6 +20,14 @@ type cleanRule struct {
 func NewTitleCleaner() *TitleCleaner {
 	tc := &TitleCleaner{}
 
+	// Strip leading progress spinners some terminal apps animate in the title
+	// (◐◑◒◓, braille spinners ⠋⠙⠹…, ✳✶✻✽·): otherwise every frame is a "change"
+	tc.rules = append(tc.rules, cleanRule{
+		name:    "leading_spinner",
+		pattern: regexp.MustCompile(`^[\x{25D0}-\x{25D3}\x{2800}-\x{28FF}\x{2733}\x{2736}\x{273B}\x{273D}\x{00B7}*]+\s*`),
+		replace: "",
+	})
+
 	// Strip unread/notification counts: "(1,064)", "(3)", "(12)"
 	tc.rules = append(tc.rules, cleanRule{
 		name:    "unread_counts",
