@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-RescueTime Linux Activity Tracker - a native Go application that monitors active window usage and submits time tracking data to RescueTime. Backends: GNOME Wayland (via the Focused Window D-Bus extension, see README "GNOME (Wayland)"), Hyprland (`hyprctl`), X11 (`xdotool`).
+RescueTime Linux Activity Tracker - a native Go application that monitors active window usage and submits time tracking data to RescueTime. Backends: GNOME Wayland (via the Focused Window D-Bus extension, see README "GNOME (Wayland)"), Hyprland (`hyprctl`), X11 such as XFCE (`xdotool` + `xprop`, see README "XFCE and other X11 desktops").
 
 ## Build and Run Commands
 
@@ -87,7 +87,9 @@ Multi-file Go application (`package main`) with these source files:
 | `monitor.go` | Monitor: poll loop, idle/lock, privacy filter, on-disk queue, background submission |
 | `window.go` | WindowBackend/IdleDetector interfaces, Hyprland/xdotool backends, backend selection |
 | `gnome.go` | GNOME backend + idle/lock detector over D-Bus (godbus) |
+| `x11.go` | X11 idle detector (MIT-SCREEN-SAVER via xgb) + lock via D-Bus, `xprop` WM_CLASS parsing |
 | `appname.go` | window class → app name mapping |
+| `contrib/` | systemd user unit; XFCE autostart entry (XFCE doesn't start `graphical-session.target`) |
 | `tracker.go` | ActivitySession, ActivitySummary, ActivityTracker + all methods |
 | `api.go` | API types, activation, submission (parallel with bounded concurrency) |
 | `config.go` | Config struct, Duration JSON wrapper, XDG-aware config loading |
