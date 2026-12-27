@@ -6,7 +6,7 @@ A native Linux activity tracker for [RescueTime](https://www.rescuetime.com) tha
 
 ## Features
 
-- **Multi-Desktop Support** — GNOME Wayland (Focused Window D-Bus extension), Hyprland (`hyprctl`) and X11 (`xdotool`) with auto-detection
+- **Multi-Desktop Support** — GNOME Wayland (Focused Window D-Bus extension), Hyprland (`hyprctl`) and X11, e.g. XFCE (`xdotool` + `xprop`) with auto-detection
 - **Idle & Lock Detection (GNOME)** — Pauses tracking when the screen is locked or there's no input for 3 minutes, and doesn't count the idle time
 - **Privacy Options** — Send app names only (no window titles) and/or ignore listed apps
 - **Dry Run** — Print exactly what would be submitted without sending anything
@@ -28,7 +28,7 @@ A native Linux activity tracker for [RescueTime](https://www.rescuetime.com) tha
 ## Requirements
 
 - **OS:** Linux with Wayland or X11
-- **Desktop:** GNOME 45+ with the [Focused Window D-Bus](https://extensions.gnome.org/extension/5592/) extension, Hyprland (`hyprctl`), or X11/XWayland (`xdotool`) — auto-detected
+- **Desktop:** GNOME 45+ with the [Focused Window D-Bus](https://extensions.gnome.org/extension/5592/) extension, Hyprland (`hyprctl`), or X11/XWayland (`xdotool` and `xprop`) — auto-detected
 - **Build:** Go 1.25+
 - **RescueTime Account:** Free or paid account with API access
 
@@ -182,6 +182,20 @@ journalctl --user -u rescuetime-linux -f   # logs
 ```
 
 The unit runs `-track -submit -quiet`, starts with the graphical session (`PartOf`/`After=graphical-session.target`), restarts on failure, and has 75 s on logout to make a final submission. Only one instance can use the queue at a time, so stop the service (`systemctl --user stop rescuetime-linux`) before running `-track` by hand; `-dry-run` can run alongside it.
+
+## XFCE and other X11 desktops
+
+```bash
+sudo apt install xdotool              # xprop is usually installed already (x11-utils)
+install -Dm644 contrib/rescuetime-linux-autostart.desktop ~/.config/autostart/rescuetime-linux.desktop
+```
+
+XFCE doesn't start `graphical-session.target`, so the systemd unit above never starts by itself there. The autostart entry restarts the service at every XFCE login.
+
+- **Window:** `xdotool getactivewindow` and `getwindowname`, class from `xprop WM_CLASS`, polled every 5 s (an app switch is seen up to 5 s late). The XFCE desktop and panel count as no activity.
+- **Idle:** milliseconds since the last input, from the X server's MIT-SCREEN-SAVER extension (light-locker's own `GetSessionIdleTime` always returns 0).
+- **Lock:** `GetActive` on `org.gnome.ScreenSaver`, which light-locker and xfce4-screensaver also provide.
+- **Limitation:** after leaving XFCE the service keeps running with the X11 backend until the next XFCE login restarts it; if you switch to the GNOME session, run `systemctl --user restart rescuetime-linux` once.
 
 ## GNOME (Wayland)
 

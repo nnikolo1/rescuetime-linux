@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=RescueTime tracker
+Comment=Starts the rescuetime-linux user service (desktops that don't start graphical-session.target, e.g. XFCE)
+Exec=systemctl --user restart rescuetime-linux.service
+OnlyShowIn=XFCE;
+NoDisplay=true

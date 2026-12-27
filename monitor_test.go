@@ -41,7 +41,11 @@ func (r *recordingSubmitter) Submit(s []ActivitySession) []bool {
 	return done
 }
 
-var t0 = time.Date(2026, 12, 19, 10, 0, 0, 0, time.Local)
+// t0 is yesterday 10:00 local: recent enough not to be pruned as stale.
+var t0 = func() time.Time {
+	y, mo, d := time.Now().AddDate(0, 0, -1).Date()
+	return time.Date(y, mo, d, 10, 0, 0, 0, time.Local)
+}()
 
 func at(sec int) time.Time { return t0.Add(time.Duration(sec) * time.Second) }
 
@@ -244,6 +248,18 @@ func TestInProgressSessionNotDoubleCounted(t *testing.T) {
 	}
 }
 
+func TestShutdownWithStaleQueueDoesNotWait(t *testing.T) {
+	m := newTestMonitor(&fakeBackend{}, nil)
+	m.submitter = &recordingSubmitter{}
+	old := time.Now().Add(-8 * 24 * time.Hour)
+	m.queue = []ActivitySession{{StartTime: old, EndTime: old.Add(time.Minute), Duration: time.Minute, AppClass: "code"}}
+	start := time.Now()
+	m.Shutdown(time.Now())
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("Shutdown waited %v with nothing to send", d)
+	}
+}
+
 func TestSaveAndLoadQueue(t *testing.T) {
 	dir := t.TempDir()
 	store, err := NewPersistenceStore(filepath.Join(dir, "sessions.json"))
@@ -440,7 +456,7 @@ func TestDetectBackendName(t *testing.T) {
 	if n, _ := detectBackendName(env(map[string]string{"XDG_CURRENT_DESKTOP": "Hyprland", "HYPRLAND_INSTANCE_SIGNATURE": "x"}), none); n != "hyprland" {
 		t.Errorf("Hyprland → %q", n)
 	}
-	if n, _ := detectBackendName(env(map[string]string{"XDG_CURRENT_DESKTOP": "XFCE", "DISPLAY": ":0"}), func(c string) bool { return c == "xdotool" }); n != "xdotool" {
+	if n, _ := detectBackendName(env(map[string]string{"XDG_CURRENT_DESKTOP": "XFCE", "DISPLAY": ":0"}), func(c string) bool { return c == "xdotool" || c == "xprop" }); n != "xdotool" {
 		t.Errorf("XFCE → %q", n)
 	}
 	if _, err := detectBackendName(env(map[string]string{"XDG_CURRENT_DESKTOP": "KDE"}), none); err == nil {

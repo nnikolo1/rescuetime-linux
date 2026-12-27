@@ -73,3 +73,16 @@ func TestIsMissingObject(t *testing.T) {
 		t.Error("plain error is not missing object")
 	}
 }
+
+func TestParseWMClass(t *testing.T) {
+	for out, want := range map[string][2]string{
+		`WM_CLASS(STRING) = "ptyxis", "ptyxis"`:                 {"ptyxis", "ptyxis"},
+		`WM_CLASS(STRING) = "xfce4-terminal", "Xfce4-terminal"`: {"xfce4-terminal", "Xfce4-terminal"},
+		`WM_CLASS(STRING) = "solo"`:                             {"solo", ""},
+		`WM_CLASS:  not found.`:                                 {"", ""},
+	} {
+		if i, c := parseWMClass(out); i != want[0] || c != want[1] {
+			t.Errorf("parseWMClass(%q) = %q, %q; want %q", out, i, c, want)
+		}
+	}
+}

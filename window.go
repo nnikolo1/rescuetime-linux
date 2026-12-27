@@ -72,7 +72,8 @@ func (b *HyprlandBackend) GetActiveWindow() (*ActiveWindow, error) {
 
 func (b *HyprlandBackend) Name() string { return "hyprland" }
 
-// XdotoolBackend gets the active window via xdotool (X11/XWayland).
+// XdotoolBackend gets the active window via xdotool and its class via xprop
+// (X11/XWayland). xdotool has no portable class command.
 type XdotoolBackend struct{}
 
 func (b *XdotoolBackend) GetActiveWindow() (*ActiveWindow, error) {
@@ -83,9 +84,9 @@ func (b *XdotoolBackend) GetActiveWindow() (*ActiveWindow, error) {
 	}
 	windowID := strings.TrimSpace(string(idOut))
 
-	classOut, err := exec.Command("xdotool", "getwindowclassname", windowID).Output()
+	instance, class, err := xpropWMClass(windowID)
 	if err != nil {
-		return nil, fmt.Errorf("xdotool getwindowclassname failed: %v", err)
+		return nil, err
 	}
 
 	titleOut, err := exec.Command("xdotool", "getwindowname", windowID).Output()
@@ -93,10 +94,11 @@ func (b *XdotoolBackend) GetActiveWindow() (*ActiveWindow, error) {
 		return nil, fmt.Errorf("xdotool getwindowname failed: %v", err)
 	}
 
-	return &ActiveWindow{
-		Class: strings.TrimSpace(string(classOut)),
-		Title: strings.TrimSpace(string(titleOut)),
-	}, nil
+	title := strings.TrimSpace(string(titleOut))
+	if class == "" && instance == "" && title == "" {
+		return nil, nil
+	}
+	return &ActiveWindow{Class: class, Instance: instance, Title: title}, nil
 }
 
 func (b *XdotoolBackend) Name() string { return "xdotool" }
@@ -114,11 +116,11 @@ func detectBackendName(getenv func(string) string, has func(string) bool) (strin
 	if getenv("HYPRLAND_INSTANCE_SIGNATURE") != "" || has("hyprctl") {
 		return "hyprland", nil
 	}
-	if getenv("DISPLAY") != "" && has("xdotool") {
+	if getenv("DISPLAY") != "" && has("xdotool") && has("xprop") {
 		return "xdotool", nil
 	}
 	return "", fmt.Errorf("no window backend found (XDG_CURRENT_DESKTOP=%q): "+
-		"use GNOME with the Focused Window D-Bus extension, Hyprland, or install xdotool (X11)",
+		"use GNOME with the Focused Window D-Bus extension, Hyprland, or install xdotool and xprop (X11)",
 		getenv("XDG_CURRENT_DESKTOP"))
 }
 
@@ -146,7 +148,7 @@ func SelectBackend(name string) (WindowBackend, IdleDetector, error) {
 		if name == "hyprland" {
 			return &HyprlandBackend{}, nil, nil
 		}
-		return &XdotoolBackend{}, nil, nil
+		return &XdotoolBackend{}, &X11IdleDetector{bus: &sessionBus{}}, nil
 	default:
 		return nil, nil, fmt.Errorf("unknown backend %q (want auto, gnome, hyprland or xdotool)", name)
 	}

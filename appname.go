@@ -39,6 +39,8 @@ var appAliases = map[string]string{
 var ignoredShellClasses = map[string]bool{
 	"gnome-shell":         true,
 	"ding":                true, // Desktop Icons NG (Ubuntu desktop icons)
+	"xfdesktop":           true, // XFCE desktop
+	"xfce4-panel":         true, // XFCE panel
 	"com.rastersoft.ding": true,
 }
 

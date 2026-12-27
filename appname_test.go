@@ -24,6 +24,9 @@ func TestNormalizeAppName(t *testing.T) {
 		{"", "gimp", "gimp"},
 		{"", "", ""},
 		{"gnome-shell", "", ""},
+		{"Xfdesktop", "xfdesktop", ""},
+		{"Xfce4-panel", "xfce4-panel", ""},
+		{"Xfce4-terminal", "xfce4-terminal", "xfce4-terminal"},
 		{"Ding", "", ""},
 		{"Some App", "", "some-app"},
 	}

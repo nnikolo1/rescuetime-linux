@@ -320,6 +320,8 @@ func (m *Monitor) Shutdown(now time.Time) {
 		}
 		if len(m.queue) > 0 {
 			m.StartSubmit(time.Now())
+		}
+		if m.submitting { // StartSubmit may have pruned the queue to nothing
 			select {
 			case done := <-m.results:
 				m.FinishSubmit(done, time.Now())

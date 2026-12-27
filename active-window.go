@@ -174,9 +174,9 @@ func main() {
 		os.Exit(1)
 	}
 
-	// The GNOME backend gets pushed app switches, so it only needs to poll
-	// for title changes and idle: use a slower default to save CPU.
-	if backend.Name() == "gnome" && !intervalSet && cfg.PollingInterval == DefaultConfig().PollingInterval {
+	// GNOME gets pushed app switches; xdotool starts two processes per poll.
+	// Both use a 5 s default to save CPU (an X11 switch is seen up to 5 s late).
+	if (backend.Name() == "gnome" || backend.Name() == "xdotool") && !intervalSet && cfg.PollingInterval == DefaultConfig().PollingInterval {
 		cfg.PollingInterval = Duration{5 * time.Second}
 	}
 
